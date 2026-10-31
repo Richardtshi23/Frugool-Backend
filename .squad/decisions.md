@@ -123,6 +123,169 @@ Date: 2026-10-31 · Requested by: Richardtshi23
 - AddProductImages migration is data-only (table made by AddCartDomain).
 - Client: replacing the main image deletes the old main; gallery order only reorders existing images (new uploads append).
 
+### Morpheus — Conversion roadmap audit
+Date: 2026-10-31 · Status: AUDIT (analysis only, findings document)
+
+Read-only audit findings (no source modified). E-commerce health check: typical e-com 1–3% conversion; recovery goal targets abandoned carts (∼70% of carts, recovery emails win back ∼5–10%).
+
+#### Findings summary
+- Honesty issues: stock urgency hardcoded ("Selling Fast"), no variant/size model, qty uncapped by stock; shipping cost shown but not charged.
+- SEO/preview: no title/meta/OG/JSON-LD; SPA without SSR; no sitemap/robots.
+- Guest checkout path unclear; only Stitch gateway; no transactional emails; `ICartRecoveryNotifier` only logs.
+- Image perf: no lazy loading/srcset; search/sort/filters missing; no analytics.
+- Positives: reviews exist, cart persistence + recovery tokens, Cloudinary gallery, outbox/webhooks.
+
+#### Quick wins (1–2 days each)
+1. Shipping mismatch: charge or remove consistently; add free-shipping threshold bar.
+2. Honest stock: "Only N left" when qty ≤ 5; "Out of stock" disables CTA; cap qty to stock; remove fake urgency.
+3. SEO basics: real title, meta description, OG tags, per-route Title/Meta service, robots.txt, favicon/theme.
+4. Image perf: loading="lazy", width/height, decoding=async, Cloudinary transforms + srcset.
+5. Trust & delivery: estimate, returns summary, payment badges on PDP/cart/checkout.
+6. Accessibility: alt text, button labels, focus, keyboard nav, color contrast, form labels/aria-live.
+7. Analytics events: GA4/Meta pixel integration (view_item, add_to_cart, begin_checkout, purchase).
+8. Sort/filter: price, newest, rating, in-stock via query params.
+
+#### Medium (3–8 days)
+- Transactional email service (SMTP/SendGrid behind `IEmailSender`).
+- Real abandoned-cart recovery: 3-step sequence, consent, recovery link, track in `CartEvent`.
+- Guest checkout: nullable `Orders.UserId`, email capture first, optional account creation post-purchase.
+- Discount codes: entity, validate endpoint, apply on payment.
+- Reviews upgrade: verified-buyer badge, photos, rating histogram, JSON-LD.
+- Related/cross-sell: same category, frequently-bought-together, in-cart upsell.
+- Structured data + sitemap: Product/Offer/Breadcrumb JSON-LD; dynamic sitemap.xml.
+- Newsletter popup: exit-intent/footer with incentive (10% off), `Subscriber` table, consent (POPIA).
+- Order tracking: guest lookup by reference+email, status timeline, courier tracking field.
+- Wishlist: `WishlistItem` table, heart icon, move-to-cart, guest via localStorage.
+- Payment options: EFT/Payflex/Ozow/Apple Pay; show real BNPL if integrated.
+
+#### Larger (2+ weeks)
+- Variants/sizes (`ProductVariant`: option, SKU, stock, price).
+- SSR/prerender (Angular Universal).
+- Shipping engine: zones/weights, live courier rates, tracking webhooks.
+- Search upgrade: typo-tolerant/autocomplete (Meilisearch), faceted filters.
+- Personalisation, A/B testing, loyalty/referrals, SMS/WhatsApp recovery.
+
+#### Top 5 recommended next
+1. Fix shipping mismatch (quick win 1).
+2. Transactional email + order confirmation (Medium 1).
+3. Real cart recovery sequence (Medium 2).
+4. Guest checkout + email capture (Medium 3).
+5. Analytics + SEO + honest stock (Quick wins 7, 3, 2).
+
+---
+
+### Neo — Conversion API contract (final)
+Date: 2026-10-31 · Base: `https://localhost:7148/api`. JSON camelCase. Money: ZAR (2 dp). Guest: `X-Cart-Session` header (8–64 chars, [A-Za-z0-9-]); JWT for logged-in. Errors: 400/404 `{ "message":"..." }`, 429 rate limit.
+
+#### 1. Shipping (single source)
+- Config: `Shipping:FlatRate` (63.99), `Shipping:FreeThreshold` (1000, UI banner says R1000 but client hard-codes 599 — stop hard-coding, read from API).
+- `GET /shipping/quote?subtotal=450.00` → `{ "subtotal", "shipping", "isFree", "flatRate", "freeShippingThreshold", "amountUntilFreeShipping", "currency":"ZAR" }`
+- CartDto gains: `subtotal`, `shipping`, `discountCode`, `discountAmount`, `grandTotal`, `freeShippingThreshold`, `amountUntilFreeShipping`, `isFreeShipping`. Old `total` = subtotal (items only).
+
+#### 2. Discounts
+- `POST /discounts/validate` `{ "code", "email", "subtotal" }` → `{ "valid", "message", "code", "type":"Percent|Fixed", "value", "discountAmount", "expiresAtUtc" }` (always HTTP 200).
+- `POST /cart/discount` `{ "code", "email" }` → CartDto. `DELETE /cart/discount` → CartDto.
+- Server re-prices on payment; client totals never trusted.
+- **Admin** CRUD: `GET/POST /admin/discounts`, `GET/PUT/DELETE /admin/discounts/{id}`.
+
+#### 3. Payment / guest checkout
+- `POST /payments` (anonymous OK; email required; adds optional `discountCode`) → 202 + `orderNumber`, `subtotal`, `shipping`, `discountAmount`, `total`.
+- Stock: 400 `{ "message":"'Lamp' only has 3 left." }` if qty > stock.
+- Order confirmation email sent server-side on success.
+
+#### 4. Order tracking (guest)
+- `GET /orders/track?orderNumber=FG-XXXXXXXX&email=a@b.com` → 404 if mismatch (no enumeration), else `{ "orderNumber", "status":"Paid|Pending|Fulfilled", "orderDate", "paidAtUtc", "subtotal", "shipping", "discountAmount", "total", "shippingCity", "items" }`.
+- Rate-limited.
+
+#### 5. Newsletter / popup reward (server-side random)
+- `POST /newsletter/subscribe` `{ "email", "segment", "source":"popup|footer|checkout", "consent":true }` → `{ "subscribed", "alreadySubscribed", "reward":{ "code", "percent", "expiresAtUtc", "firstOrderOnly", "isExisting" } }`.
+- Draw: 10% (70%), 15% (25%), 25% (5%). Reveal after response; never client-side.
+- Same email again → same reward with `isExisting:true` (no re-roll). Single-use, 7d, first-order-only, emailed.
+- Rate-limited.
+- `GET /newsletter/unsubscribe?token=...` → 200 `{ "unsubscribed":true }`. No marketing/recovery emails to unsubscribed.
+
+#### 6. Abandoned cart recovery
+- Email link: `{ClientBaseUrl}/shopping-cart?recover={token}` → client calls `GET /cart/recover/{token}` to load.
+- Unsubscribe link: `{ClientBaseUrl}/unsubscribe?token=...`.
+- Email only goes out if `POST /cart/email` captured email first.
+
+#### 7. Products
+- ProductDto / ProductListItemDto / ProductDetailDto gain: `lowStock` (bool, qty ≤ 5 and > 0), `averageRating`, `reviewCount`.
+- UI: "Only N left" iff lowStock; "Out of stock" iff !inStock || qty==0; remove hard-coded banner.
+- `GET /products/list?category=&sort=newest|price_asc|price_desc|rating&inStock=true&minPrice=&maxPrice=&page=1&pageSize=24&q=` → `{ "items", "page", "pageSize", "totalCount" }`.
+- `GET /products/{id}/related?take=4` → ProductDto[] (same category, no self, in-stock first).
+- Add/PUT qty capped to stock; out of stock → 400.
+
+#### 8. Reviews
+- `GET /reviews/get-reviews?productId=1` → approved only: `[{ id, name, comment, rating, createdAt, isVerifiedBuyer }]`.
+- `GET /reviews/summary?productId=1` → `{ "average", "count", "histogram":{"1":0,"2":0,...,"5":7} }`.
+- `POST /reviews/add-review` `{ productId, name, comment, rating(1-5), email? }` → 202 `{ "message", "isVerifiedBuyer" }`.
+- **Admin**: `GET /reviews/admin/pending`, `POST /reviews/admin/{id}/approve`, `DELETE /reviews/admin/{id}`.
+
+#### 9. SEO
+- `GET /sitemap.xml` and `GET /robots.txt` served by API host (root, not /api). Config `Site:ClientBaseUrl` for `<loc>`.
+- If Angular host differs, proxy or copy to client.
+
+#### Config keys (ops)
+- `Smtp:Host/Port/User/Password/FromAddress/FromName/UseSsl` (empty Host ⇒ emails logged, not sent).
+- `Site:ClientBaseUrl`, `Shipping:FlatRate`, `Shipping:FreeThreshold`, `Recovery:Steps` (min: 60/1440/4320), `Popup:*`.
+
+#### Addendum
+- Order confirmation email links to `/track-order?orderNumber=&email=` (client side).
+- CartDto also returns `isFreeShipping`.
+- Migration `AddConversionFeatures` generated.
+
+---
+
+### Neo: Cart domain implementation (conversion)
+Date: 2026-10-31
+
+- Cart identity: JWT NameIdentifier → UserId; else `X-Cart-Session` header.
+- Server-authoritative prices/names; qty capped at Product.Qty; out-of-stock → 400.
+- Merge (`POST api/cart/sync`): guest (server) + client lines → max() per product, sum into user cart, delete guest. No guest cart → raise qty only (no double-count on repeat).
+- Abandonment: Active/Recovered carts with items older than `Cart:ExpireAfterDays` → Expired. Activity on Abandoned/Expired → Recovered.
+- Admin endpoints require `[Authorize(Roles="Admin")]`; TokenService adds Role claim.
+- `ICartRecoveryNotifier` (logging stub); email cap `Cart:MaxRecoveryEmails`.
+- Migration `AddCartDomain` includes full model (also Payments/Outbox/Inbox/ProductImages, Orders.PaymentId/PaidAtUtc, PaymentMethod nullable). Trinity/Owner C: do NOT re-generate; add only future model-only migrations. ProductImages data-copy NOT in migration yet.
+- Trinity hook: `ICartService.MarkCheckedOutAsync(cartId, orderId)`, `GetCartAsync(cartId)`. Client: `getCartId()`, `setCartEmail(email)`.
+- Tests: 64 pass (run from fresh copy, VS locks bin/).
+
+---
+
+### Neo: Session persistence fix
+Date: 2026-10-31
+
+**Decision**: Access token in memory; session restored on app start via APP_INITIALIZER POST /api/auth/refresh with HttpOnly refresh cookie.
+
+- Refresh cookie: HttpOnly, Secure, SameSite=None, Path=/api/auth, 14d persistent, same in login/refresh/logout. Legacy Path=/ cookie deleted on login/logout.
+- Refresh tokens rotate only when older than 1h (concurrent tabs/requests don't revoke each other).
+- Client refresh single-flight (shareReplay); interceptor skips /auth/*, redirects to /login only if was signed in.
+- CORS: set `Cors:AllowedOrigins` (env `Cors__AllowedOrigins__0`) to production Angular origin — REQUIRED in prod. localhost:4200 stays allowed.
+- ClockSkew: 30s → 1min. Access token: 15 min unchanged. Auth:AdminEmails role logic unchanged.
+- Caveat: Safari/iOS ITP blocks cross-site cookies; if SPA and API on different registrable domains, serve both under one domain or proxy /api for mobile reliability.
+
+---
+
+### Trinity: Conversion client implementation
+Date: 2026-10-31
+
+- Analytics: `AnalyticsService` → `window.dataLayer`; no-op unless `environment.analytics.enabled`; optional gtag via measurementId.
+- SEO: client-side `SeoService` + JSON-LD Product (JS-rendered). SSR NOT enabled (needs server/hosting changes); sitemap.xml/robots.txt served by API, proxy/copy to client.
+- Popup code stored in localStorage `PENDING_CODE_KEY`; cart/checkout auto-apply via `POST /cart/discount`.
+- Routes added: `/cart?recover=`, `/track-order`, `/unsubscribe?token=`.
+- Flags: hero "1,200+ Happy Customers" + BNPL text with no integration — left as-is, needs business decision.
+- Removed: fake PayPal/Apple Pay buttons, fake "Selling Fast" banner.
+- Blocked on Neo: all new endpoints (newsletter, discounts, shipping/quote, orders/track, products/list, related, reviews/summary, payments w/ discountCode/orderNumber) must be live; client has fallbacks only for products/list.
+
+---
+
+### Trinity: Mobile list layout
+Date: 2026-10-31 · Files: Frugool-Angular/src/app
+
+Fix: mobile-only media queries. ≤768px: hide nav spacer (.nav-spacer), compact banner (no subtitle, single scrollable category row). ≤480px: tighten list-of-items spacing. (app.component.html/.css, banner.component.css, list-of-items.component.css; no auth files touched.)
+
+---
+
 ## Governance
 
 - All meaningful changes require team consensus
