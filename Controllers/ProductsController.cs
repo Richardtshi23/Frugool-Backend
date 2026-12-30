@@ -1,4 +1,4 @@
-﻿using HolyWater.Server.Interfaces;
+using HolyWater.Server.Interfaces;
 using HolyWater.Server.Models;
 using HolyWater.Server.services;
 using Microsoft.AspNetCore.Http;
@@ -26,6 +26,16 @@ namespace HolyWater.Server.Controllers
             return Ok(products);
         }
 
+        [HttpGet("list")]
+        public IActionResult List([FromQuery] ProductQuery query) => Ok(_productService.GetProductsPage(query));
+
+        [HttpGet("{id:int}/related")]
+        public IActionResult Related(int id, [FromQuery] int take = 4)
+        {
+            var related = _productService.GetRelated(id, take);
+            return related == null ? NotFound() : Ok(related);
+        }
+
         [HttpGet("CheckOnline")]
         public IActionResult CheckOnline()
         {
@@ -37,6 +47,7 @@ namespace HolyWater.Server.Controllers
         public IActionResult GetProduct([FromQuery] int id)
         {
             var response = _productService.GetProduct(id);
+            if (response == null) return NotFound();
             return Ok(response);
         }
 

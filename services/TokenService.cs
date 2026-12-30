@@ -1,4 +1,4 @@
-﻿using HolyWater.Server.Interfaces;
+using HolyWater.Server.Interfaces;
 using HolyWater.Server.Models;
 using Microsoft.Extensions.Configuration;
 using Microsoft.IdentityModel.Tokens;
@@ -26,6 +26,7 @@ namespace HolyWater.Server.services
                 new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
                 new Claim(JwtRegisteredClaimNames.Email, user.Email),
                 new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()), 
+                new Claim(ClaimTypes.Role, ResolveRole(user)),
                 // Add other claims/roles as needed
             };
 
@@ -38,6 +39,14 @@ namespace HolyWater.Server.services
             );
 
             return new JwtSecurityTokenHandler().WriteToken(token);
+        }
+
+        // Role comes from tblUserAccount.Role; Auth:AdminEmails is a bootstrap list so the first admin is never locked out.
+        private string ResolveRole(UserAccount user)
+        {
+            var admins = _config.GetSection("Auth:AdminEmails").Get<string[]>() ?? Array.Empty<string>();
+            if (admins.Contains(user.Email, StringComparer.OrdinalIgnoreCase)) return "Admin";
+            return string.IsNullOrWhiteSpace(user.Role) ? "User" : user.Role!.Trim();
         }
 
         public RefreshToken CreateRefreshToken(string ipAddress, int userId, DateTime now, int days)

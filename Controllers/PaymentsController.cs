@@ -1,13 +1,12 @@
-﻿using HolyWater.Server.Models;
+using System.Security.Claims;
+using HolyWater.Server.Interfaces;
 using HolyWater.Server.Models;
+using HolyWater.Server.Models.Dtos.Payments;
+using HolyWater.Server.PaymentSettings;
+using HolyWater.Server.services.Payments;
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
-using Newtonsoft.Json;
-using System.Net.Http.Headers;
-using System.Security.Cryptography;
-using System.Text;
+using Microsoft.Extensions.Options;
 
 namespace HolyWater.Server.Controllers
 {
@@ -15,167 +14,127 @@ namespace HolyWater.Server.Controllers
     [ApiController]
     public class PaymentsController : ControllerBase
     {
-        private readonly AppDbContext _context;
-        public PaymentsController(AppDbContext context)
+        private readonly IPaymentService _payments;
+        private readonly PaymentSpool _spool;
+        private readonly StitchOptions _stitch;
+        private readonly PaymentsOptions _options;
+        private readonly TimeProvider _time;
+        private readonly ILogger<PaymentsController> _log;
+
+        public PaymentsController(IPaymentService payments, PaymentSpool spool, IOptions<StitchOptions> stitch,
+            IOptions<PaymentsOptions> options, TimeProvider time, ILogger<PaymentsController> log)
         {
-                _context = context;
+            _payments = payments;
+            _spool = spool;
+            _stitch = stitch.Value;
+            _options = options.Value;
+            _time = time;
+            _log = log;
         }
 
-        [HttpPost("paystack-webhook")]
+        [HttpPost]
+        [AllowAnonymous]
+        public async Task<ActionResult<CreatePaymentResponse>> Create([FromBody] CreatePaymentRequest request, CancellationToken ct)
+        {
+            try
+            {
+                var response = await _payments.CreateAsync(request, GetUserId(), ct);
+                return response.Queued ? Accepted(response) : Ok(response);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpGet("{paymentId:guid}/status")]
+        [AllowAnonymous]
+        public async Task<ActionResult<PaymentStatusDto>> Status(Guid paymentId, CancellationToken ct)
+        {
+            var status = await _payments.GetStatusAsync(paymentId, ct);
+            return status == null ? NotFound() : Ok(status);
+        }
+
+        [HttpPost("stitch-webhook")]
         [AllowAnonymous]
         [IgnoreAntiforgeryToken]
-        public async Task<IActionResult> PaystackWebhook()
+        public async Task<IActionResult> StitchWebhook(CancellationToken ct)
         {
-            
-            // 1. Read the body
-            var json = await new StreamReader(Request.Body).ReadToEndAsync();
+            string body;
+            using (var reader = new StreamReader(Request.Body))
+                body = await reader.ReadToEndAsync(ct);
 
-            // 2. Validate the Paystack signature
-            var signature = Request.Headers["x-paystack-signature"];
-            var secret = "sk_test_4dffb697c2841bc2d4630e4e905662f9a639a608";
-
-            var computed = new HMACSHA512(Encoding.UTF8.GetBytes(secret))
-                .ComputeHash(Encoding.UTF8.GetBytes(json));
-
-            var computedHex = BitConverter.ToString(computed).Replace("-", "").ToLower();
-
-            if (computedHex != signature)
-                return Unauthorized(); // signature mismatch
-
-            // 3. Parse event
-            dynamic evt = JsonConvert.DeserializeObject(json);
-
-            string refer = evt.data.reference;
-            var existingOrder = await _context.Orders.FirstOrDefaultAsync(o => o.Reference == refer);
-
-            if (existingOrder != null)
+            var svixId = Request.Headers["svix-id"].ToString();
+            var valid = StitchWebhookVerifier.Verify(_stitch.WebhookSecret, svixId,
+                Request.Headers["svix-timestamp"].ToString(), Request.Headers["svix-signature"].ToString(), body,
+                _time.GetUtcNow(), TimeSpan.FromSeconds(_options.WebhookToleranceSeconds));
+            if (!valid)
             {
-                return Ok();
+                _log.LogWarning("Rejected Stitch webhook with invalid signature");
+                return Unauthorized();
             }
 
-            if (evt.@event == "charge.success")
+            try
             {
-                string reference = evt.data.reference;
-                int amount = evt.data.amount;
-                string? userId = evt?.data?.metadata?.userId ?? 0;
-                var cartItems = evt.data.metadata?.cartItems;
-                List<CartItem> items = new();
-
-                foreach (var item in cartItems.items)
-                {
-                    items.Add(new CartItem
-                    {
-                        Id = item.id,
-                        Qty = item.qty,
-                        Name = item.name,
-                        Category = item.category,
-                        Image = item.image
-                    });
-                }
-
-                var order = new Orders
-                {
-                    UserId = Convert.ToInt32(userId),
-                    TotalAmount = amount / 100m, // convert cents to rands
-                    Reference = reference,
-                    OrderDate = DateTime.UtcNow,
-                    Status = evt.@event,
-                    ShippingAddress = evt.data.metadata.address,
-                    ShippingCity = evt.data.metadata.city,
-                    ShippingPostalCode = evt.data.metadata.postal,
-                    PaymentMethod = "Paystack",
-                    ShippingCountry = "SA",
-                    //ShippingCountry = evt.data.metadata.country,    
-                    Items = items.Select(i => new OrderItem
-                    {
-                        ProductId = i.Id ?? 0,
-                        Quantity = i.Qty,
-                        ProductName = i.Name,
-                        Category = i.Category,
-                        ProductImage = i.Image
-                    }).ToList(),
-                };
-
-                _context.Orders.Add(order);
-                _context.SaveChanges();
+                await _payments.IngestWebhookAsync(svixId, body, ct);
             }
-
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // DB unavailable: keep the event on disk and acknowledge so Stitch does not have to rely on retries.
+                _log.LogError(ex, "Could not persist webhook {EventId}; spooling to disk", svixId);
+                _spool.Append(svixId, body);
+            }
             return Ok();
         }
-            
-        [HttpPost("initiate-payment")]
-        public async Task<IActionResult> InitiatePayment([FromBody]PaymentRequest request)
-        {
-            var client = new HttpClient();
-            client.DefaultRequestHeaders.Authorization =
-                new AuthenticationHeaderValue("Bearer", "sk_test_4dffb697c2841bc2d4630e4e905662f9a639a608");
 
-            var data = new
+        [Obsolete("Use POST api/payments. Kept for one release while the client switches over.")]
+        [HttpPost("initiate-stitch-payment")]
+        [AllowAnonymous]
+        public async Task<IActionResult> InitiateStitchPayment([FromBody] LegacyPaymentRequest request, CancellationToken ct)
+        {
+            var meta = request.Metadata;
+            if (meta == null) return BadRequest(new { message = "Metadata is required." });
+
+            var create = new CreatePaymentRequest
             {
-                email = request.Email,
-                amount = request.Amount * 100, // Paystack uses cents
-                callback_url = "http://localhost:4200/shopping-cart",
-                metadata = new
+                Email = request.Email,
+                Items = meta.Items.Where(i => i.Id != null)
+                    .Select(i => new CheckoutItemDto { ProductId = i.Id!.Value, Quantity = i.Qty }).ToList(),
+                Shipping = new ShippingDto
                 {
-                    userId = request.UserId ?? 0,
-                    cartItems = request.Metadata,
-                    address = request.Metadata.Address,
-                    city = request.Metadata.City,
-                    postal = request.Metadata.Postal,
-                    phone = request.Metadata.Phone,
-                    name = request.Metadata.Name,
+                    Name = meta.Name ?? string.Empty,
+                    Phone = meta.Phone,
+                    Address = meta.Address ?? string.Empty,
+                    City = meta.City ?? string.Empty,
+                    Postal = meta.Postal ?? string.Empty
                 }
             };
 
-            var response = await client.PostAsJsonAsync(
-                "https://api.paystack.co/transaction/initialize",
-                data
-            );
+            try
+            {
+                var response = await _payments.CreateAsync(create, GetUserId(), ct);
+                return Accepted(response);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
 
-            var json = await response.Content.ReadFromJsonAsync<PaystackInitResponse>();
+        [HttpGet("admin/dead-letters")]
+        [Authorize(Roles = "Admin")]
+        public async Task<ActionResult<List<PaymentStatusDto>>> DeadLetters(CancellationToken ct) =>
+            Ok(await _payments.GetDeadLettersAsync(ct));
 
-            return Ok(json.Data.authorization_url);
+        [HttpPost("admin/{paymentId:guid}/retry")]
+        [Authorize(Roles = "Admin")]
+        public async Task<IActionResult> Retry(Guid paymentId, CancellationToken ct) =>
+            await _payments.RetryAsync(paymentId, ct) ? Accepted() : NotFound();
+
+        private int? GetUserId()
+        {
+            var raw = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+            return int.TryParse(raw, out var id) ? id : null;
         }
     }
-    public class PaystackInitResponse
-    {
-        public bool Status { get; set; } 
-        public string Message { get; set; }
-        public PaystackInitData Data { get; set; }
-    }
-
-    public class PaystackInitData
-    {
-        public string authorization_url { get; set; }
-        public string access_code { get; set; }
-        public string Reference { get; set; }
-    }
-
-    public class PaymentRequest
-    {
-        public string Email { get; set; } = string.Empty;   // guest or logged-in user email
-        public int Amount { get; set; }                     // total amount (Rands, not cents)
-        public int? UserId { get; set; }                    // null for guest, number for logged in user
-        public Metadata Metadata { get; set; }                     // cart being checked out
-    }
-
-    public class Metadata
-    {
-        public List<CartItem> Items { get; set; } = new();
-        public string City { get; set; }
-        public string Postal { get; set; }
-        public string Address { get; set; }
-        public string Phone { get; set; }
-        public string Name { get; set; }
-    }
-
-    public class CartItem
-    {
-        public int? Id { get; set; }
-        public int Qty { get; set; }
-        public string Name { get; set; }
-        public string Category { get; set; }
-        public string Image { get; set; }
-    }
-
 }

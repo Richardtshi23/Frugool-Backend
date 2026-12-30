@@ -1,181 +1,96 @@
-﻿using HolyWater.Server.Interfaces;
-using HolyWater.Server.Models;
-using Microsoft.AspNetCore.Http;
+using HolyWater.Server.Interfaces;
+using HolyWater.Server.Models.Dtos;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using System;
-using System.IO;
-using System.Threading.Tasks;
-using CloudinaryDotNet;
-using CloudinaryDotNet.Actions;
+
 namespace HolyWater.Server.Controllers
 {
     [Route("api/[controller]")]
     [ApiController]
+    [Authorize(Roles = "Admin")]
     public class ProductsAdminController : ControllerBase
     {
-        readonly IProductsAdminService _productsAdminService;
-        private readonly Cloudinary _cloudinary;
-        public ProductsAdminController(IProductsAdminService productsAdminService, Cloudinary cloudinary)
+        readonly IProductsAdminService _products;
+        readonly IProductImageService _images;
+
+        public ProductsAdminController(IProductsAdminService products, IProductImageService images)
         {
-            _productsAdminService = productsAdminService;
-            _cloudinary = cloudinary;
+            _products = products;
+            _images = images;
         }
 
         [HttpGet("get-All-Products")]
-        public IActionResult GetProduct()
-        {
-            var products = _productsAdminService.GetAllProducts();
-            return Ok(products);
-        }
+        public async Task<ActionResult<List<ProductListItemDto>>> GetAll(CancellationToken ct)
+            => Ok(await _products.GetAllAsync(ct));
 
         [HttpGet("getProductById")]
-        public IActionResult GetProduct([FromQuery] int id)
+        public Task<ActionResult<ProductDetailDto>> GetByQuery([FromQuery] int id, CancellationToken ct) => Get(id, ct);
+
+        [HttpGet("getProductById/{id:int}")]
+        public async Task<ActionResult<ProductDetailDto>> Get(int id, CancellationToken ct)
         {
-            var product = _productsAdminService.GetProductById(id);
-            return Ok(product);
-        }
-
-        [HttpDelete("deleteProductById/{id}")]
-        public IActionResult RemoveProduct([FromRoute] int id)
-        {
-            _productsAdminService.DeleteProduct(id);
-            return Ok();
-        }
-        [HttpPut("updateProduct-with-image")]
-        public async Task<IActionResult> UpdateProduct([FromForm] ProductDTO product, [FromQuery] int id)
-        {
-            try
-            {
-                // 1. Get the existing product from the DB first
-                var existingProduct = _productsAdminService.GetProductById(id);
-                if (existingProduct == null) return NotFound("Product not found");
-
-                string imagePath = existingProduct.Image; // Default to the current image URL
-
-                // 2. Only upload if a NEW file was provided
-                if (product.Image != null && product.Image.Length > 0)
-                {
-                    using var stream = product.Image.OpenReadStream();
-                    var uploadParams = new ImageUploadParams()
-                    {
-                        File = new FileDescription(product.Image.FileName, stream),
-                        Transformation = new Transformation().Height(500).Width(500).Crop("fill"),
-                        Folder = "products"
-                    };
-
-                    var uploadResult = await _cloudinary.UploadAsync(uploadParams);
-
-                    if (uploadResult.Error != null)
-                        throw new Exception(uploadResult.Error.Message);
-
-                    imagePath = uploadResult.SecureUrl.ToString();
-
-                    // OPTIONAL: Delete the old image from Cloudinary here if you want to save space
-                    // You would need to parse the PublicId from the old URL
-                }
-
-                // 3. Map the updated details
-                var prod = new Product()
-                {
-                    Name = product.Name,
-                    Title = product.Title,
-                    Price = (decimal)product.Price,
-                    OldPrice = (decimal)product.OldPrice,
-                    Category = product.Category,
-                    Description = product.Description,
-                    InStock = product.InStock,
-                    Onsale = product.OnSale,
-                    Qty = product.Qty,
-                    Image = imagePath // Uses new URL or keeps the old one
-                };
-
-                _productsAdminService.UpdateProduct(prod, id);
-
-                var products = _productsAdminService.GetAllProducts();
-                return Ok(products);
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"UPDATE ERROR: {ex.Message}");
-                return StatusCode(500, new { error = ex.Message });
-            }
+            var product = await _products.GetByIdAsync(id, ct);
+            return product == null ? NotFound() : Ok(product);
         }
 
         [HttpPost("AddProduct-with-image")]
-        public async Task<IActionResult> AddProduct([FromForm] ProductDTO product)
+        [RequestSizeLimit(60_000_000)]
+        public async Task<ActionResult<ProductDetailDto>> Add([FromForm] ProductCreateRequest request, CancellationToken ct)
         {
             try
             {
-                string imageUrl = string.Empty;
-
-                if (product.Image != null && product.Image.Length > 0)
-                {
-                    // 1. Open the file stream
-                    using var stream = product.Image.OpenReadStream();
-
-                    // 2. Setup upload parameters
-                    var uploadParams = new ImageUploadParams()
-                    {
-                        File = new FileDescription(product.Image.FileName, stream),
-                        // This automatically resizes/crops the image on upload (Optional)
-                        Transformation = new Transformation().Height(500).Width(500).Crop("fill")
-                    };
-
-                    // 3. Upload to Cloudinary
-                    var uploadResult = await _cloudinary.UploadAsync(uploadParams);
-
-                    if (uploadResult.Error != null)
-                        throw new Exception(uploadResult.Error.Message);
-
-                    // 4. Get the permanent URL
-                    imageUrl = uploadResult.SecureUrl.ToString();
-                }
-
-                var prod = new Product()
-                {
-                    Name = product.Name,
-                    Title = product.Title,
-                    Price = (decimal)product.Price,
-                    OldPrice = (decimal)product.OldPrice,
-                    Category = product.Category,
-                    Description = product.Description,
-                    InStock = product.InStock,
-                    Onsale = product.OnSale,
-                    Qty = product.Qty,
-                    Image = imageUrl 
-                };
-
-                _productsAdminService.AddProduct(prod);
-                return Ok(new { message = "Product added successfully", url = imageUrl });
+                var created = await _products.CreateAsync(request, ct);
+                return Created($"api/productsAdmin/getProductById/{created.Id}", created);
             }
-            catch (Exception ex)
-            {
-                return StatusCode(500, new { error = ex.Message });
-            }
+            catch (MediaValidationException ex) { return BadRequest(new { error = ex.Message }); }
         }
 
-        [Obsolete("This method is no longer used. Image uploads are now handled directly with Cloudinary in the AddProduct and UpdateProduct methods.")]
-        private async Task<string> CreatedImagePathAsync(ProductDTO product)
+        [HttpPut("updateProduct-with-image")]
+        [RequestSizeLimit(60_000_000)]
+        public Task<ActionResult<ProductDetailDto>> UpdateByQuery([FromForm] ProductUpdateRequest request, [FromQuery] int id, CancellationToken ct)
+            => Update(id, request, ct);
+
+        [HttpPut("{id:int}/updateProduct-with-image")]
+        [RequestSizeLimit(60_000_000)]
+        public async Task<ActionResult<ProductDetailDto>> Update(int id, [FromForm] ProductUpdateRequest request, CancellationToken ct)
         {
-            // Use Path.Combine for Linux/Windows compatibility
-            var uploadsFolder = Path.Combine(Directory.GetCurrentDirectory(), "wwwroot", "images");
-
-            if (!Directory.Exists(uploadsFolder))
+            try
             {
-                Directory.CreateDirectory(uploadsFolder);
+                var updated = await _products.UpdateAsync(id, request, ct);
+                return updated == null ? NotFound() : Ok(updated);
             }
+            catch (MediaValidationException ex) { return BadRequest(new { error = ex.Message }); }
+        }
 
-            // Generate unique filename
-            var uniqueFileName = Guid.NewGuid().ToString() + Path.GetExtension(product.Image.FileName);
-            var filePath = Path.Combine(uploadsFolder, uniqueFileName);
+        [HttpDelete("deleteProductById/{id:int}")]
+        public async Task<IActionResult> Delete(int id, CancellationToken ct)
+            => await _products.DeleteAsync(id, ct) ? NoContent() : NotFound();
 
-            // SAVE ASYNC: Critical for Render's stability
-            using (var fileStream = new FileStream(filePath, FileMode.Create))
-            {
-                await product.Image.CopyToAsync(fileStream);
-            }
+        [HttpGet("{id:int}/images")]
+        public Task<IActionResult> ListImages(int id, CancellationToken ct) => Run(() => _images.ListAsync(id, ct));
 
-            return $"/images/{uniqueFileName}";
+        [HttpPost("{id:int}/images")]
+        [RequestSizeLimit(60_000_000)]
+        public Task<IActionResult> AddImages(int id, [FromForm] List<IFormFile> files, [FromForm] List<string>? alts, CancellationToken ct)
+            => Run(() => _images.AddSecondaryAsync(id, files, alts, ct));
+
+        [HttpPut("{id:int}/images/{imageId:int}/primary")]
+        public Task<IActionResult> SetPrimary(int id, int imageId, CancellationToken ct)
+            => Run(() => _images.SetPrimaryAsync(id, imageId, ct));
+
+        [HttpPut("{id:int}/images/order")]
+        public Task<IActionResult> Reorder(int id, [FromBody] ReorderImagesRequest request, CancellationToken ct)
+            => Run(() => _images.ReorderAsync(id, request.ImageIds, ct));
+
+        [HttpDelete("{id:int}/images/{imageId:int}")]
+        public Task<IActionResult> DeleteImage(int id, int imageId, CancellationToken ct)
+            => Run(() => _images.DeleteAsync(id, imageId, ct));
+
+        async Task<IActionResult> Run<T>(Func<Task<T>> action)
+        {
+            try { return Ok(await action()); }
+            catch (KeyNotFoundException ex) { return NotFound(new { error = ex.Message }); }
+            catch (MediaValidationException ex) { return BadRequest(new { error = ex.Message }); }
         }
     }
 }

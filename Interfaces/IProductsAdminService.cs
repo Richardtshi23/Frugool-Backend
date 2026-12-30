@@ -1,13 +1,13 @@
-﻿using HolyWater.Server.Models;
+using HolyWater.Server.Models.Dtos;
 
 namespace HolyWater.Server.Interfaces
 {
     public interface IProductsAdminService
     {
-        void AddProduct(Product product);
-        List<Product> GetAllProducts();
-        Product GetProductById(int id);
-        void UpdateProduct(Product product, int id);
-        void DeleteProduct(int id);
+        Task<List<ProductListItemDto>> GetAllAsync(CancellationToken ct = default);
+        Task<ProductDetailDto?> GetByIdAsync(int id, CancellationToken ct = default);
+        Task<ProductDetailDto> CreateAsync(ProductCreateRequest request, CancellationToken ct = default);
+        Task<ProductDetailDto?> UpdateAsync(int id, ProductUpdateRequest request, CancellationToken ct = default);
+        Task<bool> DeleteAsync(int id, CancellationToken ct = default);
     }
 }

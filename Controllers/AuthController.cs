@@ -70,16 +70,9 @@ namespace HolyWater.Server.Controllers
             user.RefreshTokens?.Add(refreshToken);
             await _db.SaveChangesAsync();
 
-            // Set HttpOnly cookie for refresh token
-            var cookieOptions = new CookieOptions
-            {
-                HttpOnly = true,
-                Secure = false,
-                SameSite = SameSiteMode.None,
-                Expires = refreshToken.ExpiresAt,
-                Path = "/"
-            };
-            Response.Cookies.Append("refreshToken", refreshToken.Token, cookieOptions);
+            // Remove the legacy Path=/ cookie older logins created, then set the real one.
+            Response.Cookies.Delete("refreshToken", new CookieOptions { Path = "/", Secure = true, SameSite = SameSiteMode.None });
+            SetRefreshCookie(refreshToken.Token, refreshToken.ExpiresAt);
 
             return Ok(new AuthResponseDto(accessToken, accessExpiresAt, user.Email));
         }
@@ -96,24 +89,34 @@ namespace HolyWater.Server.Controllers
             var user = stored.User!;
             var accessToken = _tokens.CreateAccessToken(user, out var accessExpiresAt);
 
-            // Optionally rotate refresh tokens: revoke old and create new
-            stored.Revoked = true;
-            var refreshDays = int.Parse(_config["Jwt:RefreshTokenExpirationDays"] ?? "14");
-            var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-            var newRt = _tokens.CreateRefreshToken(ip, user.Id, DateTime.UtcNow, refreshDays);
-            user.RefreshTokens?.Add(newRt);
-            await _db.SaveChangesAsync();
+            // Rotate only once the token is over an hour old, so concurrent refreshes (tabs, retries) don't revoke each other.
+            var active = stored;
+            if (stored.CreatedAt <= DateTime.UtcNow.AddHours(-1))
+            {
+                stored.Revoked = true;
+                var refreshDays = int.Parse(_config["Jwt:RefreshTokenExpirationDays"] ?? "14");
+                var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                active = _tokens.CreateRefreshToken(ip, user.Id, DateTime.UtcNow, refreshDays);
+                user.RefreshTokens?.Add(active);
+                await _db.SaveChangesAsync();
+            }
 
-            Response.Cookies.Append("refreshToken", newRt.Token, new CookieOptions
+            SetRefreshCookie(active.Token, active.ExpiresAt);
+
+            return Ok(new AuthResponseDto(accessToken, accessExpiresAt, user.Email));
+        }
+
+        // Login, refresh and logout must use identical attributes or the browser keeps a stale copy.
+        private void SetRefreshCookie(string value, DateTime expiresUtc)
+        {
+            Response.Cookies.Append("refreshToken", value, new CookieOptions
             {
                 HttpOnly = true,
                 Secure = true,
-                SameSite = SameSiteMode.Strict,
-                Expires = newRt.ExpiresAt,
+                SameSite = SameSiteMode.None,
+                Expires = new DateTimeOffset(DateTime.SpecifyKind(expiresUtc, DateTimeKind.Utc)),
                 Path = "/api/auth"
             });
-
-            return Ok(new AuthResponseDto(accessToken, accessExpiresAt, user.Email));
         }
 
         [HttpPost("logout")]
@@ -131,12 +134,12 @@ namespace HolyWater.Server.Controllers
                 }
             }
 
-            // Clear cookie
-            var cookieOptions = new CookieOptions { HttpOnly = true, Secure = true, SameSite = SameSiteMode.Strict, Expires = DateTime.UtcNow.AddDays(-1), Path = "/api/auth" };
-            Response.Cookies.Append("refreshToken", "", cookieOptions);
+            Response.Cookies.Delete("refreshToken", new CookieOptions { Path = "/", Secure = true, SameSite = SameSiteMode.None });
+            SetRefreshCookie("", DateTime.UtcNow.AddDays(-1));
             return Ok();
         }
 
+        [Authorize]
         [HttpGet("me")]
         public async Task<IActionResult> Me()
         {

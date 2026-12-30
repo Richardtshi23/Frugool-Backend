@@ -1,4 +1,4 @@
-﻿namespace HolyWater.Server.Models
+namespace HolyWater.Server.Models
 {
     public class Review
     {
@@ -10,5 +10,8 @@
         public int rating { get; set; }  // 1-5
         public int UserId { get; set; }  
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+        public string? Email { get; set; }
+        public bool IsApproved { get; set; }
+        public bool IsVerifiedBuyer { get; set; }
     }
 }

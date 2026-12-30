@@ -1,4 +1,4 @@
-﻿using HolyWater.Server.Models;
+using HolyWater.Server.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore; // Make sure you have this using statement
 
@@ -51,6 +51,43 @@ namespace HolyWater.Server.Controllers
                 .ToList();
 
             return Ok(ordersAndItems);
+        }
+
+        // Guest-friendly lookup. Both values must match; a miss is always a plain 404 so orders cannot be enumerated.
+        [HttpGet("track")]
+        [Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("track")]
+        public async Task<IActionResult> Track([FromQuery] string? orderNumber, [FromQuery] string? email, CancellationToken ct)
+        {
+            var normalized = services.EmailAddresses.Normalize(email);
+            if (string.IsNullOrWhiteSpace(orderNumber) || orderNumber.Length > 64 || normalized == null)
+                return BadRequest(new { message = "Order number and a valid email are required." });
+
+            var reference = orderNumber.Trim().ToUpperInvariant();
+            var order = await _context.Orders.AsNoTracking().Include(o => o.Items)
+                .FirstOrDefaultAsync(o => o.Reference == reference && o.Email == normalized, ct);
+            if (order == null) return NotFound(new { message = "We could not find that order." });
+
+            return Ok(new
+            {
+                orderNumber = order.Reference,
+                status = order.Status,
+                orderDate = order.OrderDate,
+                paidAtUtc = order.PaidAtUtc,
+                subtotal = order.Subtotal,
+                shipping = order.ShippingAmount,
+                discountAmount = order.DiscountAmount,
+                total = order.TotalAmount,
+                shippingCity = order.ShippingCity,
+                items = order.Items.Select(i => new
+                {
+                    productId = i.ProductId,
+                    productName = i.ProductName,
+                    productImage = i.ProductImage,
+                    quantity = i.Quantity,
+                    unitPrice = i.UnitPrice,
+                    subtotal = i.Subtotal
+                })
+            });
         }
 
         // --- ADMIN ENDPOINTS ---
@@ -170,7 +207,7 @@ namespace HolyWater.Server.Controllers
         public class OrderDto
         {
             public int Id { get; set; }
-            public int UserId { get; set; }
+            public int? UserId { get; set; }
             public string? Username { get; set; }
             public string Reference { get; set; }
             public DateTime OrderDate { get; set; }

@@ -19,5 +19,6 @@ namespace HolyWater.Server.Models
         public bool Onsale { get; set; }
         public int Qty { get; set; }
         public ICollection<Review> Reviews { get; set; }
+        public ICollection<ProductImage> Images { get; set; } = new List<ProductImage>();
     }
 }
